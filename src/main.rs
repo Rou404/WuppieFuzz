@@ -52,6 +52,7 @@ mod fuzzer;
 pub mod header;
 mod initial_corpus;
 mod input;
+mod minimizer;
 pub mod monitors;
 mod openapi;
 pub mod openapi_mutator;
