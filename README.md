@@ -82,6 +82,20 @@ is JaCoCo, and give the classes directory as follows:
 cargo run -- fuzz openapi.yaml --coverage-format jacoco --jacoco-class-dir ../Targets/app/target/classes/
 ```
 
+### Deduplicate and minimize crashes
+
+The `dedup` command replays crash files, groups matching crash identities, and
+writes one representative per cluster to `unique/`. Add `--minimize` to reduce
+each selected representative to a deterministic 1-minimal request sequence:
+
+```sh
+cargo run -- dedup crashes --output crash_dedup --openapi-spec openapi.yaml --minimize
+```
+
+Use `--minimize all` to minimize every reproduced crash file. Results mirror the
+input tree under `crash_dedup/minimized/`; the representative result is reused
+for `unique/`.
+
 ## Configuration file
 
 If you want to use a configuration file instead of/in combination with command

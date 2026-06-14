@@ -8,7 +8,7 @@ use std::{
 
 use clap::{Parser, Subcommand, ValueEnum, value_parser};
 use libafl::schedulers::powersched::BaseSchedule;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 use url::Url;
 
@@ -29,6 +29,16 @@ lazy_static! {
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
+}
+
+/// Selects which reproduced crash inputs are minimized during deduplication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum MinimizationMode {
+    /// Minimize only the selected representative of each crash cluster.
+    Representative,
+    /// Minimize every reproduced crash file.
+    All,
 }
 
 /// The list of supported subcommands.
@@ -141,9 +151,15 @@ pub enum Commands {
         /// Overwrite previous deduplication output artifacts.
         #[arg(long)]
         force: bool,
-        /// Minimize the selected representative for each reproduced crash cluster.
-        #[arg(long)]
-        minimize: bool,
+        /// Minimize one representative per cluster, or every reproduced crash file.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "MODE",
+            num_args = 0..=1,
+            default_missing_value = "representative"
+        )]
+        minimize: Option<MinimizationMode>,
         /// The OpenAPI specification of the program under test
         #[arg(long, value_name = "OPENAPI_SPEC.YAML")]
         openapi_spec: Option<PathBuf>,
