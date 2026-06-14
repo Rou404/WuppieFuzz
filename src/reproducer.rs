@@ -59,7 +59,7 @@ pub fn reproduce(input_file: &Path) -> Result<()> {
             error!(
                 "Cannot instantiate request: missing value for backreferenced parameter: {error}"
             );
-            continue;
+            break;
         };
         parameter_feedback.process_request(request_index, &request);
 

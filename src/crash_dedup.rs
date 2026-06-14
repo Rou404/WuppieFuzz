@@ -14,7 +14,7 @@ use walkdir::WalkDir;
 use crate::{
     configuration::{Configuration, MinimizationMode},
     crash_identity::CrashIdentity,
-    crash_replay::{ObservedCrash, replay_input},
+    crash_replay::{ObservedCrash, ReplayOutcome, replay_input},
     input::OpenApiInput,
     minimizer::{
         MinimizationReport, MinimizationResult, MinimizationStatus, failed, minimize_with,
@@ -45,7 +45,7 @@ pub fn dedup_crashes(
         let source_path = relative_string(crash_directory, crash_file);
         match OpenApiInput::from_file(crash_file) {
             Ok(input) => match replay_input(&input, &api, config) {
-                Ok(Some(observed_crash)) => match fs::metadata(crash_file) {
+                Ok(ReplayOutcome::Crash(observed_crash)) => match fs::metadata(crash_file) {
                     Ok(metadata) => {
                         add_observed_crash_to_clusters(
                             &mut clusters,
@@ -62,10 +62,16 @@ pub fn dedup_crashes(
                         });
                     }
                 },
-                Ok(None) => {
+                Ok(ReplayOutcome::Completed) => {
                     non_reproducible.push(CrashFileResult {
                         path: source_path,
                         reason: String::from("Replay did not reproduce a crash"),
+                    });
+                }
+                Ok(ReplayOutcome::Stopped(reason)) => {
+                    non_reproducible.push(CrashFileResult {
+                        path: source_path,
+                        reason: format!("Replay stopped: {reason}"),
                     });
                 }
                 Err(error) => {

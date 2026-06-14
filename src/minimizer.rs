@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::{
-    crash_replay::ObservedCrash,
+    crash_replay::ReplayOutcome,
     input::{Body, OpenApiInput, OpenApiRequest, ParameterContents},
 };
 
@@ -41,16 +41,23 @@ pub(crate) fn minimize_with<Replay>(
     mut replay: Replay,
 ) -> MinimizationResult
 where
-    Replay: FnMut(&OpenApiInput) -> Result<Option<ObservedCrash>>,
+    Replay: FnMut(&OpenApiInput) -> Result<ReplayOutcome>,
 {
     let original_request_count = input.0.len();
     let baseline = match replay(&input).context("Replaying baseline representative") {
-        Ok(Some(baseline)) => baseline,
-        Ok(None) => {
+        Ok(ReplayOutcome::Crash(baseline)) => baseline,
+        Ok(ReplayOutcome::Completed) => {
             return failed(
                 original_request_count,
                 0,
                 String::from("Baseline input did not reproduce a crash"),
+            );
+        }
+        Ok(ReplayOutcome::Stopped(reason)) => {
+            return failed(
+                original_request_count,
+                0,
+                format!("Baseline replay stopped: {reason}"),
             );
         }
         Err(error) => {
@@ -90,7 +97,7 @@ where
                 }
             };
 
-            if let Some(observation) = observation
+            if let ReplayOutcome::Crash(observation) = observation
                 && observation.identity.cluster_key() == expected_cluster_key
             {
                 current = candidate;
@@ -246,5 +253,62 @@ fn body_contents_mut(body: &mut Body) -> Option<&mut ParameterContents> {
         Body::TextPlain(contents)
         | Body::ApplicationJson(contents)
         | Body::XWwwFormUrlencoded(contents) => Some(contents),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        crash_identity::{CrashIdentity, CrashKind, ObservedExitKind, ResponseClass},
+        crash_replay::ObservedCrash,
+        input::Method,
+    };
+
+    fn request(path: &str) -> OpenApiRequest {
+        OpenApiRequest {
+            method: Method::Get,
+            path: path.into(),
+            body: Body::Empty,
+            parameters: Default::default(),
+        }
+    }
+
+    fn observed_crash() -> ObservedCrash {
+        ObservedCrash {
+            identity: CrashIdentity {
+                exit_kind: ObservedExitKind::Crash,
+                crash_kind: CrashKind::Http5xx,
+                http_status: Some(500),
+                validation_error_discriminant: None,
+                endpoint: Some(String::from("GET /crash")),
+                response_class: ResponseClass::Json,
+            },
+            crashing_request_index: 1,
+            oracle_crash_id: None,
+        }
+    }
+
+    #[test]
+    fn stopped_candidate_does_not_preserve_crash() {
+        let crash = observed_crash();
+        let cluster_key = crash.identity.cluster_key();
+        let input = OpenApiInput(vec![request("/setup"), request("/crash")]);
+        let mut replay_count = 0;
+
+        let result = minimize_with(input, &cluster_key, |_| {
+            replay_count += 1;
+            if replay_count == 1 {
+                Ok(ReplayOutcome::Crash(crash.clone()))
+            } else {
+                Ok(ReplayOutcome::Stopped(String::from(
+                    "invalid response-backreference",
+                )))
+            }
+        });
+
+        assert_eq!(result.report.status, MinimizationStatus::Unchanged);
+        assert_eq!(result.report.removed_request_count, 0);
+        assert_eq!(result.report.candidate_replays, 2);
     }
 }

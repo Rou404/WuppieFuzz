@@ -34,6 +34,14 @@ pub struct ObservedCrash {
     pub crashing_request_index: usize,
     pub oracle_crash_id: Option<String>,
 }
+
+/// Result of replaying a complete crash input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplayOutcome {
+    Crash(ObservedCrash),
+    Completed,
+    Stopped(String),
+}
 fn coarse_response_class(response: &Response) -> ResponseClass {
     // This uses WuppieFuzz's buffered Response wrapper, so reading JSON/text here
     // does not consume the response for later validation or status access.
@@ -122,7 +130,7 @@ fn observed_response_identity(
 
 enum ReplayStep {
     Continue,
-    Stop,
+    Stop(String),
     Crash(ObservedCrash),
 }
 
@@ -131,14 +139,14 @@ enum BuiltReplayRequest {
     // WuppieFuzz could not turn this input into a request; keep replaying the sequence.
     Skip,
     // Reqwest rejected the already-built request; mirror reproducer behavior and stop replay.
-    Stop,
+    Stop(String),
 }
 
 pub fn replay_input(
     input: &OpenApiInput,
     api: &Spec,
     config: &Configuration,
-) -> Result<Option<ObservedCrash>> {
+) -> Result<ReplayOutcome> {
     let (mut authentication, cookie_store, client) = build_http_client(api)?;
 
     replay_input_with_client(
@@ -160,7 +168,7 @@ fn replay_input_with_client(
     client: &reqwest::blocking::Client,
     authentication: &mut Authentication,
     cookie_store: &std::sync::Arc<reqwest_cookie_store::CookieStoreMutex>,
-) -> Result<Option<ObservedCrash>> {
+) -> Result<ReplayOutcome> {
     let mut parameter_feedback = ParameterFeedback::new(input.len());
     for (request_index, request) in input.0.iter().enumerate() {
         match replay_request(
@@ -175,12 +183,12 @@ fn replay_input_with_client(
             &mut parameter_feedback,
         )? {
             ReplayStep::Continue => {}
-            ReplayStep::Stop => break,
-            ReplayStep::Crash(crash) => return Ok(Some(crash)),
+            ReplayStep::Stop(reason) => return Ok(ReplayOutcome::Stopped(reason)),
+            ReplayStep::Crash(crash) => return Ok(ReplayOutcome::Crash(crash)),
         }
     }
 
-    Ok(None)
+    Ok(ReplayOutcome::Completed)
 }
 fn replay_request(
     request_index: usize,
@@ -199,7 +207,7 @@ fn replay_request(
         log::debug!(
             "Cannot instantiate request while replaying crash: missing backreference: {error}"
         );
-        return Ok(ReplayStep::Stop);
+        return Ok(ReplayStep::Stop(error.to_string()));
     }
 
     parameter_feedback.process_request(request_index, &request);
@@ -214,7 +222,7 @@ fn replay_request(
     )? {
         BuiltReplayRequest::Request(request) => request,
         BuiltReplayRequest::Skip => return Ok(ReplayStep::Continue),
-        BuiltReplayRequest::Stop => return Ok(ReplayStep::Stop),
+        BuiltReplayRequest::Stop(reason) => return Ok(ReplayStep::Stop(reason)),
     };
 
     match client.execute(request_built) {
@@ -276,7 +284,7 @@ fn build_replay_request(
         Ok(request) => Ok(BuiltReplayRequest::Request(request)),
         Err(error) => {
             log::warn!("Reqwest failed to build replay request: {error}");
-            Ok(BuiltReplayRequest::Stop)
+            Ok(BuiltReplayRequest::Stop(error.to_string()))
         }
     }
 }
@@ -312,7 +320,13 @@ mod tests {
     use strum::VariantArray;
 
     use super::*;
-    use crate::input::{Body, Method};
+    use crate::{
+        input::{
+            Body, Method, ParameterContents,
+            parameter::{OReference, ParameterKind},
+        },
+        parameter_access::{ParameterAccess, ParameterAccessElements},
+    };
 
     fn validation_error() -> ValidationError {
         ValidationError::OperationNotInSpec {
@@ -458,7 +472,7 @@ mod tests {
             parameters: Default::default(),
         }]);
 
-        let crash = replay_input_with_client(
+        let outcome = replay_input_with_client(
             &input,
             &api,
             30_000,
@@ -466,8 +480,10 @@ mod tests {
             &client,
             &mut authentication,
             &cookie_store,
-        )?
-        .expect("HTTP 500 should be observed as a crash");
+        )?;
+        let ReplayOutcome::Crash(crash) = outcome else {
+            panic!("HTTP 500 should be observed as a crash, got {outcome:?}");
+        };
 
         assert_eq!(crash.crashing_request_index, 0);
         assert_eq!(crash.identity.crash_kind, CrashKind::Http5xx);
@@ -475,6 +491,51 @@ mod tests {
         assert_eq!(crash.identity.endpoint.as_deref(), Some("GET /items"));
         assert_eq!(crash.identity.response_class, ResponseClass::Json);
 
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_backreference_stops_before_later_request() -> anyhow::Result<()> {
+        let api = test_spec(String::from("http://127.0.0.1:9"));
+        let (mut authentication, cookie_store, client) = test_client_parts();
+        let input = OpenApiInput(vec![
+            OpenApiRequest {
+                method: Method::Get,
+                path: "/items".into(),
+                body: Body::Empty,
+                parameters: [(
+                    (String::from("id"), ParameterKind::Query),
+                    ParameterContents::OReference(OReference {
+                        request_index: 0,
+                        parameter_access: ParameterAccess::response_body(
+                            ParameterAccessElements::new(),
+                        ),
+                    }),
+                )]
+                .into(),
+            },
+            OpenApiRequest {
+                method: Method::Get,
+                path: "/items".into(),
+                body: Body::Empty,
+                parameters: Default::default(),
+            },
+        ]);
+
+        let outcome = replay_input_with_client(
+            &input,
+            &api,
+            30_000,
+            ValidationErrorDiscriminants::VARIANTS,
+            &client,
+            &mut authentication,
+            &cookie_store,
+        )?;
+
+        let ReplayOutcome::Stopped(reason) = outcome else {
+            panic!("unresolved backreference should stop replay, got {outcome:?}");
+        };
+        assert!(reason.contains("invalid response-backreference"));
         Ok(())
     }
 }
