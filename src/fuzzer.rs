@@ -6,11 +6,12 @@ use anyhow::{Context, Result};
 #[allow(unused_imports)]
 use libafl::Fuzzer; // This may be marked unused, but will make the compiler give you crucial error messages
 use libafl::{
-    corpus::minimizer::MapCorpusMinimizer,
+    corpus::{Corpus, Testcase, minimizer::MapCorpusMinimizer},
     events::{Event, EventFirer, EventWithStats, ExecStats},
+    executors::HasObservers,
     feedback_or,
-    feedbacks::{CrashFeedback, MapFeedback, TimeFeedback},
-    fuzzer::StdFuzzer,
+    feedbacks::{CrashFeedback, Feedback, MapFeedback, TimeFeedback},
+    fuzzer::{ExecutesInput, HasObjective, StdFuzzer},
     mutators::HavocScheduledMutator,
     observers::{CanTrack, MultiMapObserver, TimeObserver},
     schedulers::{
@@ -18,7 +19,7 @@ use libafl::{
         testcase_score::LenTimeMulTestcasePenalty,
     },
     stages::{CalibrationStage, StdPowerMutationalStage},
-    state::HasExecutions,
+    state::{HasCorpus, HasExecutions, HasSolutions},
 };
 use libafl_bolts::{current_time, prelude::OwnedMutSlice, tuples::tuple_list};
 use log::error;
@@ -39,8 +40,8 @@ use crate::{
     reporting::generate_report_path,
     state::OpenApiFuzzerState,
     types::{
-        CombinedMapObserverType, CoverageFeedbackType, ObserversTupleType, OpenApiFuzzerStateType,
-        SchedulerType,
+        CombinedMapObserverType, CoverageFeedbackType, EventManagerType, ExecutorType, FuzzerType,
+        ObserversTupleType, OpenApiFuzzerStateType, SchedulerType,
     },
 };
 
@@ -121,6 +122,14 @@ pub fn fuzz() -> Result<()> {
         endpoint_coverage_client,
     )?;
 
+    // Initial corpus entries are executed during minimization, but minimization does not feed
+    // crashes through the objective path. Import user-supplied crashing seeds first so they are
+    // available in ./crashes immediately and can be used by deduplication benchmarks.
+    if config.initial_corpus.is_some() {
+        import_initial_corpus_crashes(&mut mgr, &mut state, &mut fuzzer, &mut executor)
+            .context("Error while importing initial corpus crashes")?;
+    }
+
     // Minimize corpus
     minimize_corpus(&mut mgr, minimizer, &mut state, &mut fuzzer, &mut executor)
         .context("Error during corpus minimization")?;
@@ -151,6 +160,62 @@ pub fn fuzz() -> Result<()> {
     // Coverage reporting
     executor.generate_coverage_report_if_path(report_path.as_deref());
 
+    Ok(())
+}
+
+fn import_initial_corpus_crashes<'a>(
+    mgr: &mut EventManagerType,
+    state: &mut OpenApiFuzzerStateType,
+    fuzzer: &mut FuzzerType<'a>,
+    executor: &mut ExecutorType<'a>,
+) -> anyhow::Result<()> {
+    let corpus_ids: Vec<_> = state.corpus().ids().collect();
+    if corpus_ids.is_empty() {
+        return Ok(());
+    }
+
+    log::info!(
+        "Checking {} initial corpus entries for crashes before minimization",
+        corpus_ids.len()
+    );
+
+    let mut imported = 0;
+    for corpus_id in corpus_ids {
+        let input = state.corpus().cloned_input_for_id(corpus_id)?;
+        let exit_kind = fuzzer.execute_input(state, executor, mgr, &input)?;
+        let observers = executor.observers();
+        let is_objective =
+            fuzzer
+                .objective_mut()
+                .is_interesting(state, mgr, &input, &*observers, &exit_kind)?;
+
+        if is_objective {
+            let mut testcase = Testcase::from(input.clone());
+            testcase.set_parent_id_optional(Some(corpus_id));
+            fuzzer
+                .objective_mut()
+                .append_metadata(state, mgr, &*observers, &mut testcase)?;
+            state.solutions_mut().add(testcase)?;
+            imported += 1;
+
+            mgr.fire(
+                state,
+                EventWithStats::new(
+                    Event::Objective {
+                        input: Some(input),
+                        objective_size: state.solutions().count(),
+                    },
+                    ExecStats::new(current_time(), *state.executions()),
+                ),
+            )
+            .context("Firing objective event for initial corpus crash")?;
+        }
+    }
+
+    log::info!(
+        "Imported {imported}/{} initial corpus entries as crashes",
+        state.corpus().count()
+    );
     Ok(())
 }
 

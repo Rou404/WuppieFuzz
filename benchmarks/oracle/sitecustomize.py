@@ -36,10 +36,6 @@ if os.environ.get("COVERAGE_PROCESS_START"):
     class CachedAnalysis(Analysis):
         def __init__(self, *args, **kwargs) -> None:
             self.cache = {}
-            # coverage.py calls branch helpers during Analysis.__init__ when
-            # branch coverage is enabled. Initialize arc_data before super()
-            # so those helpers can run before update_analysis populates it.
-            self.arc_data = {}
             super().__init__(*args, **kwargs)
 
         def update_analysis(self, data, line_data, arc_data):
@@ -48,7 +44,6 @@ if os.environ.get("COVERAGE_PROCESS_START"):
             """
             self.cache = {}
             self.data = data
-            self.arc_data = arc_data
             # Identify missing statements.
             executed = list(line_data.get(self.data._file_id(self.filename), []))
             executed = self.file_reporter.translate_lines(executed)
@@ -86,9 +81,7 @@ if os.environ.get("COVERAGE_PROCESS_START"):
             """Returns a sorted list of the arcs actually executed in the code."""
             executed = self.cache.get("executed", ())
             if not executed:
-                executed = list(
-                    self.arc_data.get(self.data._file_id(self.filename), [])
-                )
+                executed = list(self.data.arcs(self.filename) or [])
                 executed = sorted(self.file_reporter.translate_arcs(executed))
                 self.cache["executed"] = executed
             return executed
@@ -467,6 +460,7 @@ if os.environ.get("COVERAGE_PROCESS_START"):
                     self.send(connection, self.CMD_OK_RESPONSE)
             except Exception as e:
                 print(f"Received exception {e}")
+                traceback.print_exc()
             finally:
                 print("WuppieFuzz - TCP connection lost, waiting for reconnect")
                 if DEBUG:

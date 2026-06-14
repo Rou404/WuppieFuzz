@@ -175,6 +175,10 @@ pub enum Commands {
         /// Custom (static) headers that should be added to each replayed request.
         #[arg(long, value_parser, value_name = "STATIC_HEADERS.YAML")]
         header: Option<PathBuf>,
+        /// Which errors the replay considers a crash. This should match the criteria
+        /// used by the fuzzing run that produced the crash files.
+        #[arg(value_parser, long, value_enum, required = false, ignore_case = true)]
+        crash_criteria: Option<Vec<ValidationErrorDiscriminants>>,
         // Manually added possible values below, since automatically showing possible values of an external (remote) enum
         // such as log::LevelFilter is not well supported.
         // See https://github.com/serde-rs/serde/issues/1301, https://github.com/serde-rs/serde/issues/723
@@ -356,6 +360,7 @@ impl Commands {
                 target,
                 authentication,
                 header,
+                crash_criteria,
                 log_level,
                 ..
             } => Ok(PartialConfiguration {
@@ -363,6 +368,7 @@ impl Commands {
                 target,
                 authentication,
                 header,
+                crash_criteria,
                 log_level,
                 ..Default::default()
             }),
