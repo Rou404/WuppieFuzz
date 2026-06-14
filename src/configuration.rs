@@ -141,6 +141,9 @@ pub enum Commands {
         /// Overwrite previous deduplication output artifacts.
         #[arg(long)]
         force: bool,
+        /// Minimize the selected representative for each reproduced crash cluster.
+        #[arg(long)]
+        minimize: bool,
         /// The OpenAPI specification of the program under test
         #[arg(long, value_name = "OPENAPI_SPEC.YAML")]
         openapi_spec: Option<PathBuf>,

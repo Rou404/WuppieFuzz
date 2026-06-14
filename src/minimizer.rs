@@ -1,7 +1,5 @@
 //! Deterministic request-sequence minimization for reproducible crashes.
 
-#![allow(dead_code)]
-
 use anyhow::{Context, Result};
 use serde::Serialize;
 
@@ -131,7 +129,7 @@ where
     }
 }
 
-fn failed(
+pub(crate) fn failed(
     original_request_count: usize,
     candidate_replays: usize,
     failure_reason: String,

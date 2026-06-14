@@ -16,13 +16,21 @@ use crate::{
     crash_identity::CrashIdentity,
     crash_replay::{ObservedCrash, replay_input},
     input::OpenApiInput,
+    minimizer::{
+        MinimizationReport, MinimizationResult, MinimizationStatus, failed, minimize_with,
+    },
     openapi::parse_api_spec,
 };
 
 const DEDUP_PROGRESS_INTERVAL: usize = 100;
 
 /// Deduplicates crash files from `crash_directory` into `output_directory`.
-pub fn dedup_crashes(crash_directory: &Path, output_directory: &Path, force: bool) -> Result<()> {
+pub fn dedup_crashes(
+    crash_directory: &Path,
+    output_directory: &Path,
+    force: bool,
+    minimize: bool,
+) -> Result<()> {
     let output_directory = prepare_output_directory(crash_directory, output_directory, force)?;
     let config = Configuration::get().map_err(anyhow::Error::msg)?;
     crate::setup_logging(config);
@@ -84,7 +92,7 @@ pub fn dedup_crashes(crash_directory: &Path, output_directory: &Path, force: boo
         );
     }
 
-    copy_unique_representatives(&output_directory, &mut clusters)?;
+    write_unique_representatives(&output_directory, &mut clusters, &api, config, minimize)?;
 
     let report = DedupReport::new(crash_files.len(), clusters, non_reproducible, skipped);
     write_report(&output_directory, &report)?;
@@ -110,6 +118,7 @@ impl DedupReport {
         let clusters: Vec<_> = clusters.into_values().collect();
         let reproduced = clusters.iter().map(|cluster| cluster.member_count).sum();
         let unique_clusters = clusters.len();
+        let minimization = minimization_summary(&clusters);
         Self {
             summary: DedupSummary {
                 total_files,
@@ -117,6 +126,7 @@ impl DedupReport {
                 unique_clusters,
                 non_reproducible: non_reproducible.len(),
                 skipped: skipped.len(),
+                minimization,
             },
             clusters,
             non_reproducible,
@@ -132,6 +142,15 @@ struct DedupSummary {
     unique_clusters: usize,
     non_reproducible: usize,
     skipped: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minimization: Option<MinimizationSummary>,
+}
+
+#[derive(Debug, Serialize)]
+struct MinimizationSummary {
+    minimized: usize,
+    unchanged: usize,
+    failed: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -149,6 +168,8 @@ struct CrashCluster {
     oracle_mixed: bool,
     representative_crashing_request_index: usize,
     identity: SerializableCrashIdentity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minimization: Option<MinimizationReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -312,6 +333,7 @@ fn add_observed_crash_to_clusters(
                 oracle_mixed: false,
                 representative_crashing_request_index: observed_crash.crashing_request_index,
                 identity: SerializableCrashIdentity::from(&observed_crash.identity),
+                minimization: None,
             };
             record_oracle_crash_id(&mut cluster, observed_crash.oracle_crash_id.as_deref());
             clusters.insert(key, cluster);
@@ -335,6 +357,46 @@ fn record_oracle_crash_id(cluster: &mut CrashCluster, oracle_crash_id: Option<&s
     cluster.oracle_mixed = cluster.oracle_crash_id_counts.len() > 1;
 }
 
+fn write_unique_representatives(
+    output_directory: &Path,
+    clusters: &mut BTreeMap<String, CrashCluster>,
+    api: &crate::openapi::spec::Spec,
+    config: &Configuration,
+    minimize: bool,
+) -> Result<()> {
+    if !minimize {
+        return copy_unique_representatives(output_directory, clusters);
+    }
+
+    let unique_directory = output_directory.join("unique");
+    fs::create_dir_all(&unique_directory).with_context(|| {
+        format!(
+            "Creating dedup unique crash directory {}",
+            unique_directory.display()
+        )
+    })?;
+
+    for (index, cluster) in clusters.values_mut().enumerate() {
+        let destination =
+            unique_directory.join(unique_file_name(index, &cluster.representative_source));
+
+        let mut result = minimize_cluster_representative(cluster, api, config);
+        if let Some(input) = result.input.take() {
+            input.to_file(&destination).map_err(anyhow::Error::msg)?;
+            if let Some(crashing_request_index) = result.crashing_request_index {
+                cluster.representative_crashing_request_index = crashing_request_index;
+            }
+        } else {
+            copy_representative(cluster, &destination)?;
+        }
+        result.report.output = Some(relative_string(output_directory, &destination));
+        cluster.minimization = Some(result.report);
+        cluster.representative = relative_string(output_directory, &destination);
+    }
+
+    Ok(())
+}
+
 fn copy_unique_representatives(
     output_directory: &Path,
     clusters: &mut BTreeMap<String, CrashCluster>,
@@ -350,17 +412,66 @@ fn copy_unique_representatives(
     for (index, cluster) in clusters.values_mut().enumerate() {
         let destination =
             unique_directory.join(unique_file_name(index, &cluster.representative_source));
-        fs::copy(&cluster.representative_source, &destination).with_context(|| {
-            format!(
-                "Copying representative crash {} to {}",
-                cluster.representative_source.display(),
-                destination.display()
-            )
-        })?;
+        copy_representative(cluster, &destination)?;
         cluster.representative = relative_string(output_directory, &destination);
     }
 
     Ok(())
+}
+
+fn copy_representative(cluster: &CrashCluster, destination: &Path) -> Result<()> {
+    fs::copy(&cluster.representative_source, destination).with_context(|| {
+        format!(
+            "Copying representative crash {} to {}",
+            cluster.representative_source.display(),
+            destination.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn minimize_cluster_representative(
+    cluster: &CrashCluster,
+    api: &crate::openapi::spec::Spec,
+    config: &Configuration,
+) -> MinimizationResult {
+    let input = match OpenApiInput::from_file(&cluster.representative_source) {
+        Ok(input) => input,
+        Err(error) => {
+            return failed(
+                0,
+                0,
+                format!("Could not read representative input: {error}"),
+            );
+        }
+    };
+
+    minimize_with(input, &cluster.key, |candidate| {
+        replay_input(candidate, api, config)
+    })
+}
+
+fn minimization_summary(clusters: &[CrashCluster]) -> Option<MinimizationSummary> {
+    let mut summary = MinimizationSummary {
+        minimized: 0,
+        unchanged: 0,
+        failed: 0,
+    };
+    let mut present = false;
+
+    for report in clusters
+        .iter()
+        .filter_map(|cluster| cluster.minimization.as_ref())
+    {
+        present = true;
+        match report.status {
+            MinimizationStatus::Minimized => summary.minimized += 1,
+            MinimizationStatus::Unchanged => summary.unchanged += 1,
+            MinimizationStatus::Failed => summary.failed += 1,
+        }
+    }
+
+    present.then_some(summary)
 }
 
 fn unique_file_name(index: usize, source_path: &Path) -> String {
@@ -416,6 +527,14 @@ fn log_summary(summary: &DedupSummary, output_directory: &Path) {
         summary.skipped,
         output_directory.display()
     );
+    if let Some(minimization) = &summary.minimization {
+        log::info!(
+            "Representative minimization: {} minimized, {} unchanged, {} failed",
+            minimization.minimized,
+            minimization.unchanged,
+            minimization.failed
+        );
+    }
 }
 
 fn relative_string(base: &Path, path: &Path) -> String {

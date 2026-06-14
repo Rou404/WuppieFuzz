@@ -113,8 +113,9 @@ pub fn main() -> Result<()> {
             crash_directory,
             output,
             force,
+            minimize,
             ..
-        } => crash_dedup::dedup_crashes(crash_directory, output, *force),
+        } => crash_dedup::dedup_crashes(crash_directory, output, *force, *minimize),
         Commands::Fuzz { .. } => fuzzer::fuzz(),
     }
 }
