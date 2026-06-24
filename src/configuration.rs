@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 use url::Url;
 
-use crate::openapi::validate_response::ValidationErrorDiscriminants;
+use crate::{
+    crash_identity::ClusterKeyStrategy, openapi::validate_response::ValidationErrorDiscriminants,
+};
 
 const DEFAULT_REQUEST_TIMEOUT: u64 = 30000;
 const DEFAULT_METHOD_MUTATION_STRATEGY: MethodMutationStrategy = MethodMutationStrategy::FollowSpec;
@@ -39,6 +41,16 @@ pub enum MinimizationMode {
     Representative,
     /// Minimize every reproduced crash file.
     All,
+}
+
+/// Selects the order in which crash files are replayed during deduplication.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum ReplayOrder {
+    /// Replay crash files in lexicographic path order.
+    #[default]
+    Forward,
+    /// Replay crash files in reverse lexicographic path order.
+    Reverse,
 }
 
 /// The list of supported subcommands.
@@ -160,6 +172,12 @@ pub enum Commands {
             default_missing_value = "representative"
         )]
         minimize: Option<MinimizationMode>,
+        /// Order in which crash files are replayed.
+        #[arg(long, value_enum, default_value_t = ReplayOrder::Forward)]
+        replay_order: ReplayOrder,
+        /// Identity dimensions used to group reproduced crashes.
+        #[arg(long, value_enum, default_value_t = ClusterKeyStrategy::Full)]
+        cluster_key: ClusterKeyStrategy,
         /// The OpenAPI specification of the program under test
         #[arg(long, value_name = "OPENAPI_SPEC.YAML")]
         openapi_spec: Option<PathBuf>,
@@ -826,10 +844,25 @@ fn verify_url(arg: &str) -> anyhow::Result<Url> {
 mod tests {
     use std::{convert::TryInto, num::NonZeroU64};
 
+    use clap::Parser;
+
     use super::{
-        Configuration, CoverageConfiguration, CoverageFormat, DEFAULT_REQUEST_TIMEOUT,
-        OutputFormat, PartialConfiguration, parse_socket_addr,
+        Cli, Commands, Configuration, CoverageConfiguration, CoverageFormat,
+        DEFAULT_REQUEST_TIMEOUT, OutputFormat, PartialConfiguration, parse_socket_addr,
     };
+    use crate::crash_identity::ClusterKeyStrategy;
+
+    #[test]
+    fn dedup_cluster_key_defaults_to_full() {
+        let cli =
+            Cli::try_parse_from(["wuppiefuzz", "dedup", "crashes", "--output", "dedup-output"])
+                .unwrap();
+
+        let Commands::Dedup { cluster_key, .. } = cli.command else {
+            panic!("expected dedup command");
+        };
+        assert_eq!(cluster_key, ClusterKeyStrategy::Full);
+    }
 
     #[test]
     fn test_try_from_empty() {

@@ -1,5 +1,4 @@
 target: http://127.0.0.1:8080/api/v3
 time-limit: 300
-report: false
 crash_criteria:
   - Status5xxNotSpecified

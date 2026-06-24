@@ -59,6 +59,18 @@ class EvaluateDedupOracleTests(TestCase):
         self.assertEqual(results["false_splits"][0]["oracle_crash_id"], "BUG-001")
         self.assertEqual(results["false_splits"][0]["cluster_count"], 2)
 
+    def test_cluster_key_metadata_is_preserved(self) -> None:
+        report = {
+            "cluster_key_strategy": "without-endpoint",
+            "included_key_fields": ["exit_kind", "crash_kind"],
+            "clusters": [],
+        }
+
+        metrics = evaluate(report, Path("clusters.json"))["metrics"]
+
+        self.assertEqual(metrics["cluster_key_strategy"], "without-endpoint")
+        self.assertEqual(metrics["included_key_fields"], ["exit_kind", "crash_kind"])
+
 
 if __name__ == "__main__":
     main()

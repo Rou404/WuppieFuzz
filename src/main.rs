@@ -114,8 +114,17 @@ pub fn main() -> Result<()> {
             output,
             force,
             minimize,
+            replay_order,
+            cluster_key,
             ..
-        } => crash_dedup::dedup_crashes(crash_directory, output, *force, *minimize),
+        } => crash_dedup::dedup_crashes(
+            crash_directory,
+            output,
+            *force,
+            *minimize,
+            *replay_order,
+            *cluster_key,
+        ),
         Commands::Fuzz { .. } => fuzzer::fuzz(),
     }
 }

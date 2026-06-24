@@ -12,8 +12,8 @@ use serde::Serialize;
 use walkdir::WalkDir;
 
 use crate::{
-    configuration::{Configuration, MinimizationMode},
-    crash_identity::CrashIdentity,
+    configuration::{Configuration, MinimizationMode, ReplayOrder},
+    crash_identity::{ClusterKeyStrategy, CrashClusterKey, CrashIdentity},
     crash_replay::{ObservedCrash, ReplayOutcome, replay_input},
     input::OpenApiInput,
     minimizer::{
@@ -23,6 +23,7 @@ use crate::{
 };
 
 const DEDUP_PROGRESS_INTERVAL: usize = 100;
+const MINIMIZATION_PROGRESS_INTERVAL: usize = 100;
 
 /// Deduplicates crash files from `crash_directory` into `output_directory`.
 pub fn dedup_crashes(
@@ -30,13 +31,15 @@ pub fn dedup_crashes(
     output_directory: &Path,
     force: bool,
     minimize: Option<MinimizationMode>,
+    replay_order: ReplayOrder,
+    cluster_key_strategy: ClusterKeyStrategy,
 ) -> Result<()> {
     let output_directory = prepare_output_directory(crash_directory, output_directory, force)?;
     let config = Configuration::get().map_err(anyhow::Error::msg)?;
     crate::setup_logging(config);
 
     let api = parse_api_spec(config)?;
-    let crash_files = get_crash_files(crash_directory)?;
+    let crash_files = get_crash_files(crash_directory, replay_order)?;
     let mut clusters = BTreeMap::new();
     let mut non_reproducible = Vec::new();
     let mut skipped = Vec::new();
@@ -53,6 +56,7 @@ pub fn dedup_crashes(
                             source_path,
                             metadata.len(),
                             observed_crash,
+                            cluster_key_strategy,
                         );
                     }
                     Err(error) => {
@@ -105,9 +109,16 @@ pub fn dedup_crashes(
         &api,
         config,
         minimize,
+        cluster_key_strategy,
     )?;
 
-    let report = DedupReport::new(crash_files.len(), clusters, non_reproducible, skipped);
+    let report = DedupReport::new(
+        crash_files.len(),
+        clusters,
+        non_reproducible,
+        skipped,
+        cluster_key_strategy,
+    );
     write_report(&output_directory, &report)?;
     log_summary(&report.summary, &output_directory);
     Ok(())
@@ -115,6 +126,8 @@ pub fn dedup_crashes(
 
 #[derive(Debug, Serialize)]
 struct DedupReport {
+    cluster_key_strategy: ClusterKeyStrategy,
+    included_key_fields: &'static [&'static str],
     summary: DedupSummary,
     clusters: Vec<CrashCluster>,
     non_reproducible: Vec<CrashFileResult>,
@@ -124,15 +137,18 @@ struct DedupReport {
 impl DedupReport {
     fn new(
         total_files: usize,
-        clusters: BTreeMap<String, CrashCluster>,
+        clusters: BTreeMap<CrashClusterKey, CrashCluster>,
         non_reproducible: Vec<CrashFileResult>,
         skipped: Vec<CrashFileResult>,
+        cluster_key_strategy: ClusterKeyStrategy,
     ) -> Self {
         let clusters: Vec<_> = clusters.into_values().collect();
         let reproduced = clusters.iter().map(|cluster| cluster.member_count).sum();
         let unique_clusters = clusters.len();
         let minimization = minimization_summary(&clusters);
         Self {
+            cluster_key_strategy,
+            included_key_fields: cluster_key_strategy.included_fields(),
             summary: DedupSummary {
                 total_files,
                 reproduced,
@@ -175,6 +191,8 @@ struct ClusterMinimizationReport {
 #[derive(Debug, Serialize)]
 struct CrashCluster {
     key: String,
+    #[serde(skip)]
+    cluster_key: CrashClusterKey,
     #[serde(skip)]
     representative_source: PathBuf,
     #[serde(skip)]
@@ -253,6 +271,7 @@ fn prepare_output_directory(
     if force {
         remove_if_exists(&output_directory.join("clusters.json"))?;
         remove_if_exists(&output_directory.join("unique"))?;
+        remove_if_exists(&output_directory.join("minimized"))?;
     }
 
     Ok(output_directory)
@@ -272,7 +291,7 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn get_crash_files(crash_directory: &Path) -> Result<Vec<PathBuf>> {
+fn get_crash_files(crash_directory: &Path, replay_order: ReplayOrder) -> Result<Vec<PathBuf>> {
     ensure_crash_directory(crash_directory)?;
 
     let mut files = Vec::new();
@@ -290,6 +309,9 @@ fn get_crash_files(crash_directory: &Path) -> Result<Vec<PathBuf>> {
     }
 
     files.sort();
+    if replay_order == ReplayOrder::Reverse {
+        files.reverse();
+    }
     Ok(files)
 }
 
@@ -319,13 +341,14 @@ fn is_crash_input_file(path: &Path) -> bool {
 }
 
 fn add_observed_crash_to_clusters(
-    clusters: &mut BTreeMap<String, CrashCluster>,
+    clusters: &mut BTreeMap<CrashClusterKey, CrashCluster>,
     source_file: &Path,
     source_path: String,
     source_size: u64,
     observed_crash: ObservedCrash,
+    cluster_key_strategy: ClusterKeyStrategy,
 ) {
-    let key = observed_crash.identity.cluster_key();
+    let key = observed_crash.identity.cluster_key(cluster_key_strategy);
     match clusters.get_mut(&key) {
         Some(cluster) => {
             cluster.members.push(source_path.clone());
@@ -341,7 +364,8 @@ fn add_observed_crash_to_clusters(
         }
         None => {
             let mut cluster = CrashCluster {
-                key: key.clone(),
+                key: key.to_string(),
+                cluster_key: key.clone(),
                 representative_source: source_file.to_path_buf(),
                 representative_size: source_size,
                 representative: source_path.clone(),
@@ -379,10 +403,11 @@ fn record_oracle_crash_id(cluster: &mut CrashCluster, oracle_crash_id: Option<&s
 fn write_minimized_outputs(
     crash_directory: &Path,
     output_directory: &Path,
-    clusters: &mut BTreeMap<String, CrashCluster>,
+    clusters: &mut BTreeMap<CrashClusterKey, CrashCluster>,
     api: &crate::openapi::spec::Spec,
     config: &Configuration,
     mode: Option<MinimizationMode>,
+    cluster_key_strategy: ClusterKeyStrategy,
 ) -> Result<()> {
     let Some(mode) = mode else {
         return copy_unique_representatives(output_directory, clusters);
@@ -396,6 +421,13 @@ fn write_minimized_outputs(
         )
     })?;
 
+    let total = match mode {
+        MinimizationMode::Representative => clusters.len(),
+        MinimizationMode::All => clusters.values().map(|cluster| cluster.members.len()).sum(),
+    };
+    let mut processed = 0;
+    log::info!("Starting crash minimization ({mode:?}): {total} files");
+
     for (index, cluster) in clusters.values_mut().enumerate() {
         let unique_destination =
             unique_directory.join(unique_file_name(index, &cluster.representative_source));
@@ -404,8 +436,13 @@ fn write_minimized_outputs(
 
         match mode {
             MinimizationMode::Representative => {
-                let mut result =
-                    minimize_source(&cluster.representative_source, &cluster.key, api, config);
+                let mut result = minimize_source(
+                    &cluster.representative_source,
+                    &cluster.cluster_key,
+                    cluster_key_strategy,
+                    api,
+                    config,
+                );
                 write_minimization_output(
                     &cluster.representative_source,
                     &unique_destination,
@@ -416,6 +453,8 @@ fn write_minimized_outputs(
                 }
                 result.report.output = Some(relative_string(output_directory, &unique_destination));
                 files.insert(representative_member, result.report);
+                processed += 1;
+                log_minimization_progress(processed, total);
             }
             MinimizationMode::All => {
                 let minimized_directory = output_directory.join("minimized");
@@ -425,7 +464,13 @@ fn write_minimized_outputs(
                 for member in &cluster.members {
                     let source = crash_directory.join(member);
                     let destination = minimized_directory.join(member);
-                    let mut result = minimize_source(&source, &cluster.key, api, config);
+                    let mut result = minimize_source(
+                        &source,
+                        &cluster.cluster_key,
+                        cluster_key_strategy,
+                        api,
+                        config,
+                    );
                     write_minimization_output(&source, &destination, &mut result)?;
                     result.report.output = Some(relative_string(output_directory, &destination));
 
@@ -434,6 +479,8 @@ fn write_minimized_outputs(
                         representative_crashing_request_index = result.crashing_request_index;
                     }
                     files.insert(member.clone(), result.report);
+                    processed += 1;
+                    log_minimization_progress(processed, total);
                 }
 
                 let representative_output = representative_output.with_context(|| {
@@ -464,7 +511,7 @@ fn write_minimized_outputs(
 
 fn copy_unique_representatives(
     output_directory: &Path,
-    clusters: &mut BTreeMap<String, CrashCluster>,
+    clusters: &mut BTreeMap<CrashClusterKey, CrashCluster>,
 ) -> Result<()> {
     let unique_directory = output_directory.join("unique");
     fs::create_dir_all(&unique_directory).with_context(|| {
@@ -497,7 +544,8 @@ fn copy_representative(cluster: &CrashCluster, destination: &Path) -> Result<()>
 
 fn minimize_source(
     source: &Path,
-    cluster_key: &str,
+    cluster_key: &CrashClusterKey,
+    cluster_key_strategy: ClusterKeyStrategy,
     api: &crate::openapi::spec::Spec,
     config: &Configuration,
 ) -> MinimizationResult {
@@ -508,7 +556,7 @@ fn minimize_source(
         }
     };
 
-    minimize_with(input, cluster_key, |candidate| {
+    minimize_with(input, cluster_key, cluster_key_strategy, |candidate| {
         replay_input(candidate, api, config)
     })
 }
@@ -602,7 +650,17 @@ fn log_progress(
 }
 
 fn should_log_progress(processed: usize, total: usize) -> bool {
-    processed < total && processed % DEDUP_PROGRESS_INTERVAL == 0
+    processed < total && processed.is_multiple_of(DEDUP_PROGRESS_INTERVAL)
+}
+
+fn log_minimization_progress(processed: usize, total: usize) {
+    if should_log_minimization_progress(processed, total) {
+        log::info!("Crash minimization progress: {processed}/{total} files processed");
+    }
+}
+
+fn should_log_minimization_progress(processed: usize, total: usize) -> bool {
+    processed == total || processed.is_multiple_of(MINIMIZATION_PROGRESS_INTERVAL)
 }
 
 fn log_summary(summary: &DedupSummary, output_directory: &Path) {
@@ -648,7 +706,7 @@ mod tests {
         fs::write(temp_dir.path().join("crash-b.metadata"), b"")?;
         fs::write(temp_dir.path().join(".hidden"), b"")?;
 
-        let files = get_crash_files(temp_dir.path())?;
+        let files = get_crash_files(temp_dir.path(), ReplayOrder::Forward)?;
 
         assert_eq!(files, vec![temp_dir.path().join("crash-a")]);
         Ok(())
@@ -662,13 +720,36 @@ mod tests {
         fs::write(temp_dir.path().join("z-crash"), b"")?;
         fs::write(nested.join("a-crash"), b"")?;
 
-        let files = get_crash_files(temp_dir.path())?;
+        let files = get_crash_files(temp_dir.path(), ReplayOrder::Forward)?;
 
         assert_eq!(
             files,
             vec![nested.join("a-crash"), temp_dir.path().join("z-crash")]
         );
         Ok(())
+    }
+
+    #[test]
+    fn get_crash_files_reverses_sorted_results() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        fs::write(temp_dir.path().join("a-crash"), b"")?;
+        fs::write(temp_dir.path().join("z-crash"), b"")?;
+
+        let files = get_crash_files(temp_dir.path(), ReplayOrder::Reverse)?;
+
+        assert_eq!(
+            files,
+            vec![
+                temp_dir.path().join("z-crash"),
+                temp_dir.path().join("a-crash"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replay_order_defaults_to_forward() {
+        assert_eq!(ReplayOrder::default(), ReplayOrder::Forward);
     }
 
     #[test]
@@ -702,6 +783,8 @@ mod tests {
         fs::write(output_dir.join("clusters.json"), b"old report")?;
         fs::create_dir(output_dir.join("unique"))?;
         fs::write(output_dir.join("unique/stale-crash"), b"old crash")?;
+        fs::create_dir(output_dir.join("minimized"))?;
+        fs::write(output_dir.join("minimized/stale-crash"), b"old crash")?;
         fs::write(output_dir.join("notes.txt"), b"keep")?;
 
         let prepared = prepare_output_directory(&crash_dir, &output_dir, true)?;
@@ -709,6 +792,7 @@ mod tests {
         assert_eq!(prepared, output_dir);
         assert!(!prepared.join("clusters.json").exists());
         assert!(!prepared.join("unique").exists());
+        assert!(!prepared.join("minimized").exists());
         assert!(prepared.join("notes.txt").exists());
         assert!(prepared.is_dir());
         Ok(())
@@ -727,6 +811,7 @@ mod tests {
             String::from("first"),
             10,
             first,
+            ClusterKeyStrategy::Full,
         );
         add_observed_crash_to_clusters(
             &mut clusters,
@@ -734,6 +819,7 @@ mod tests {
             String::from("second"),
             10,
             duplicate,
+            ClusterKeyStrategy::Full,
         );
         add_observed_crash_to_clusters(
             &mut clusters,
@@ -741,6 +827,7 @@ mod tests {
             String::from("third"),
             10,
             repeated,
+            ClusterKeyStrategy::Full,
         );
 
         assert_eq!(clusters.len(), 1);
@@ -766,6 +853,7 @@ mod tests {
             String::from("larger"),
             100,
             first,
+            ClusterKeyStrategy::Full,
         );
         add_observed_crash_to_clusters(
             &mut clusters,
@@ -773,6 +861,7 @@ mod tests {
             String::from("smaller"),
             10,
             smaller,
+            ClusterKeyStrategy::Full,
         );
 
         let cluster = clusters.values().next().unwrap();
@@ -793,6 +882,7 @@ mod tests {
             String::from("first"),
             10,
             observed_crash("GET /items"),
+            ClusterKeyStrategy::Full,
         );
         add_observed_crash_to_clusters(
             &mut clusters,
@@ -800,9 +890,79 @@ mod tests {
             String::from("second"),
             10,
             observed_crash("POST /items"),
+            ClusterKeyStrategy::Full,
         );
 
         assert_eq!(clusters.len(), 2);
+    }
+
+    #[test]
+    fn ablation_strategies_merge_only_the_selected_identity_dimension() {
+        assert_strategy_cluster_count(
+            ClusterKeyStrategy::WithoutEndpoint,
+            observed_crash("GET /items"),
+            observed_crash("POST /items"),
+            1,
+        );
+
+        let baseline = observed_crash("GET /items");
+        let mut different_status = baseline.clone();
+        different_status.identity.http_status = Some(502);
+        assert_strategy_cluster_count(
+            ClusterKeyStrategy::WithoutHttpStatus,
+            baseline.clone(),
+            different_status,
+            1,
+        );
+
+        let mut different_response_class = baseline.clone();
+        different_response_class.identity.response_class = ResponseClass::Html;
+        assert_strategy_cluster_count(
+            ClusterKeyStrategy::WithoutResponseClass,
+            baseline.clone(),
+            different_response_class,
+            1,
+        );
+
+        let mut different_all = baseline.clone();
+        different_all.identity.endpoint = Some(String::from("POST /other"));
+        different_all.identity.http_status = Some(503);
+        different_all.identity.response_class = ResponseClass::Plaintext;
+        assert_strategy_cluster_count(ClusterKeyStrategy::Core, baseline, different_all, 1);
+    }
+
+    #[test]
+    fn report_serializes_cluster_key_strategy_metadata() {
+        let mut clusters = BTreeMap::new();
+        add_observed_crash_to_clusters(
+            &mut clusters,
+            Path::new("first"),
+            String::from("first"),
+            10,
+            observed_crash("GET /items"),
+            ClusterKeyStrategy::WithoutEndpoint,
+        );
+        let report = DedupReport::new(
+            1,
+            clusters,
+            Vec::new(),
+            Vec::new(),
+            ClusterKeyStrategy::WithoutEndpoint,
+        );
+
+        let value = serde_json::to_value(report).unwrap();
+        assert_eq!(value["cluster_key_strategy"], "without-endpoint");
+        assert_eq!(
+            value["included_key_fields"],
+            serde_json::json!([
+                "exit_kind",
+                "crash_kind",
+                "http_status",
+                "validation_error_discriminant",
+                "response_class"
+            ])
+        );
+        assert_eq!(value["clusters"][0]["identity"]["endpoint"], "GET /items");
     }
 
     #[test]
@@ -825,6 +985,7 @@ mod tests {
             String::from("same-name"),
             first_crash.metadata()?.len(),
             observed_crash("GET /items"),
+            ClusterKeyStrategy::Full,
         );
         add_observed_crash_to_clusters(
             &mut clusters,
@@ -832,6 +993,7 @@ mod tests {
             String::from("nested/same-name"),
             second_crash.metadata()?.len(),
             observed_crash("POST /items"),
+            ClusterKeyStrategy::Full,
         );
 
         copy_unique_representatives(&output_dir, &mut clusters)?;
@@ -854,6 +1016,14 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn minimization_progress_logs_at_intervals_and_completion() {
+        assert!(!should_log_minimization_progress(1, 250));
+        assert!(should_log_minimization_progress(100, 250));
+        assert!(should_log_minimization_progress(200, 250));
+        assert!(should_log_minimization_progress(250, 250));
     }
 
     fn observed_crash(endpoint: &str) -> ObservedCrash {
@@ -880,6 +1050,32 @@ mod tests {
             crashing_request_index,
             oracle_crash_id: None,
         }
+    }
+
+    fn assert_strategy_cluster_count(
+        strategy: ClusterKeyStrategy,
+        first: ObservedCrash,
+        second: ObservedCrash,
+        expected: usize,
+    ) {
+        let mut clusters = BTreeMap::new();
+        add_observed_crash_to_clusters(
+            &mut clusters,
+            Path::new("first"),
+            String::from("first"),
+            10,
+            first,
+            strategy,
+        );
+        add_observed_crash_to_clusters(
+            &mut clusters,
+            Path::new("second"),
+            String::from("second"),
+            10,
+            second,
+            strategy,
+        );
+        assert_eq!(clusters.len(), expected);
     }
 
     fn assert_error_contains(error: anyhow::Error, expected: &str) {

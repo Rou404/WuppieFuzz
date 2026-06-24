@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::{
+    crash_identity::{ClusterKeyStrategy, CrashClusterKey},
     crash_replay::ReplayOutcome,
     input::{Body, OpenApiInput, OpenApiRequest, ParameterContents},
 };
@@ -37,7 +38,8 @@ pub(crate) struct MinimizationResult {
 
 pub(crate) fn minimize_with<Replay>(
     input: OpenApiInput,
-    expected_cluster_key: &str,
+    expected_cluster_key: &CrashClusterKey,
+    cluster_key_strategy: ClusterKeyStrategy,
     mut replay: Replay,
 ) -> MinimizationResult
 where
@@ -64,7 +66,7 @@ where
             return failed(original_request_count, 0, format!("{error:#}"));
         }
     };
-    if baseline.identity.cluster_key() != expected_cluster_key {
+    if baseline.identity.cluster_key(cluster_key_strategy) != *expected_cluster_key {
         return failed(
             original_request_count,
             0,
@@ -98,7 +100,7 @@ where
             };
 
             if let ReplayOutcome::Crash(observation) = observation
-                && observation.identity.cluster_key() == expected_cluster_key
+                && observation.identity.cluster_key(cluster_key_strategy) == *expected_cluster_key
             {
                 current = candidate;
                 current_crashing_request_index = observation.crashing_request_index;
@@ -292,11 +294,11 @@ mod tests {
     #[test]
     fn stopped_candidate_does_not_preserve_crash() {
         let crash = observed_crash();
-        let cluster_key = crash.identity.cluster_key();
+        let cluster_key = crash.identity.cluster_key(ClusterKeyStrategy::Full);
         let input = OpenApiInput(vec![request("/setup"), request("/crash")]);
         let mut replay_count = 0;
 
-        let result = minimize_with(input, &cluster_key, |_| {
+        let result = minimize_with(input, &cluster_key, ClusterKeyStrategy::Full, |_| {
             replay_count += 1;
             if replay_count == 1 {
                 Ok(ReplayOutcome::Crash(crash.clone()))
@@ -310,5 +312,34 @@ mod tests {
         assert_eq!(result.report.status, MinimizationStatus::Unchanged);
         assert_eq!(result.report.removed_request_count, 0);
         assert_eq!(result.report.candidate_replays, 2);
+    }
+
+    #[test]
+    fn minimization_uses_selected_cluster_key_strategy() {
+        let baseline = observed_crash();
+        let mut changed_response_class = baseline.clone();
+        changed_response_class.identity.response_class = ResponseClass::Html;
+        let expected_key = baseline
+            .identity
+            .cluster_key(ClusterKeyStrategy::WithoutResponseClass);
+        let input = OpenApiInput(vec![request("/setup"), request("/crash")]);
+        let mut replay_count = 0;
+
+        let result = minimize_with(
+            input,
+            &expected_key,
+            ClusterKeyStrategy::WithoutResponseClass,
+            |_| {
+                replay_count += 1;
+                if replay_count == 1 {
+                    Ok(ReplayOutcome::Crash(baseline.clone()))
+                } else {
+                    Ok(ReplayOutcome::Crash(changed_response_class.clone()))
+                }
+            },
+        );
+
+        assert_eq!(result.report.status, MinimizationStatus::Minimized);
+        assert_eq!(result.report.removed_request_count, 1);
     }
 }

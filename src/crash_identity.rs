@@ -2,6 +2,8 @@
 //TODO : Remove dead_code for next PR if possible
 
 use crate::openapi::validate_response::ValidationErrorDiscriminants;
+use clap::ValueEnum;
+use serde::Serialize;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CrashKind {
@@ -28,7 +30,7 @@ impl std::fmt::Display for CrashKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ResponseClass {
     Json,
     Empty,
@@ -60,7 +62,7 @@ impl std::fmt::Display for ResponseClass {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ObservedExitKind {
     Crash,
     Timeout,
@@ -72,6 +74,88 @@ impl std::fmt::Display for ObservedExitKind {
             Self::Crash => f.write_str("Crash"),
             Self::Timeout => f.write_str("Timeout"),
         }
+    }
+}
+
+/// Selects which observed identity dimensions participate in crash clustering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClusterKeyStrategy {
+    /// Use every currently supported crash identity dimension.
+    #[default]
+    Full,
+    /// Ignore the endpoint of the crashing request.
+    WithoutEndpoint,
+    /// Ignore the exact HTTP status code.
+    WithoutHttpStatus,
+    /// Ignore the normalized response body class.
+    WithoutResponseClass,
+    /// Use only exit kind, crash kind, and validation error discriminant.
+    Core,
+}
+
+impl ClusterKeyStrategy {
+    pub const fn included_fields(self) -> &'static [&'static str] {
+        match self {
+            Self::Full => &[
+                "exit_kind",
+                "crash_kind",
+                "http_status",
+                "validation_error_discriminant",
+                "endpoint",
+                "response_class",
+            ],
+            Self::WithoutEndpoint => &[
+                "exit_kind",
+                "crash_kind",
+                "http_status",
+                "validation_error_discriminant",
+                "response_class",
+            ],
+            Self::WithoutHttpStatus => &[
+                "exit_kind",
+                "crash_kind",
+                "validation_error_discriminant",
+                "endpoint",
+                "response_class",
+            ],
+            Self::WithoutResponseClass => &[
+                "exit_kind",
+                "crash_kind",
+                "http_status",
+                "validation_error_discriminant",
+                "endpoint",
+            ],
+            Self::Core => &["exit_kind", "crash_kind", "validation_error_discriminant"],
+        }
+    }
+}
+
+/// Typed key used to order and group crash observations.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CrashClusterKey {
+    exit_kind: String,
+    crash_kind: String,
+    http_status: Option<u16>,
+    validation_error_discriminant: Option<String>,
+    endpoint: Option<String>,
+    response_class: Option<ResponseClass>,
+}
+
+impl std::fmt::Display for CrashClusterKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}|{}|{}|{}|{}|{}",
+            self.exit_kind,
+            self.crash_kind,
+            self.http_status.map(|s| s.to_string()).unwrap_or_default(),
+            self.validation_error_discriminant.as_deref().unwrap_or(""),
+            self.endpoint.as_deref().unwrap_or(""),
+            self.response_class
+                .map(|response_class| response_class.to_string())
+                .unwrap_or_default(),
+        )
     }
 }
 
@@ -87,17 +171,31 @@ pub struct CrashIdentity {
 }
 
 impl CrashIdentity {
-    /// Returns the exact key used for crash clustering.
-    pub fn cluster_key(&self) -> String {
-        format!(
-            "{}|{}|{}|{}|{}|{}",
-            self.exit_kind,
-            self.crash_kind,
-            self.http_status.map(|s| s.to_string()).unwrap_or_default(),
-            self.validation_error_discriminant.as_deref().unwrap_or(""),
-            self.endpoint.as_deref().unwrap_or(""),
-            self.response_class,
-        )
+    /// Returns the key used for crash clustering under `strategy`.
+    pub fn cluster_key(&self, strategy: ClusterKeyStrategy) -> CrashClusterKey {
+        CrashClusterKey {
+            exit_kind: self.exit_kind.to_string(),
+            crash_kind: self.crash_kind.to_string(),
+            http_status: match strategy {
+                ClusterKeyStrategy::Full
+                | ClusterKeyStrategy::WithoutEndpoint
+                | ClusterKeyStrategy::WithoutResponseClass => self.http_status,
+                ClusterKeyStrategy::WithoutHttpStatus | ClusterKeyStrategy::Core => None,
+            },
+            validation_error_discriminant: self.validation_error_discriminant.clone(),
+            endpoint: match strategy {
+                ClusterKeyStrategy::Full
+                | ClusterKeyStrategy::WithoutHttpStatus
+                | ClusterKeyStrategy::WithoutResponseClass => self.endpoint.clone(),
+                ClusterKeyStrategy::WithoutEndpoint | ClusterKeyStrategy::Core => None,
+            },
+            response_class: match strategy {
+                ClusterKeyStrategy::Full
+                | ClusterKeyStrategy::WithoutEndpoint
+                | ClusterKeyStrategy::WithoutHttpStatus => Some(self.response_class),
+                ClusterKeyStrategy::WithoutResponseClass | ClusterKeyStrategy::Core => None,
+            },
+        }
     }
 
     /// Returns whether `candidate` is close enough to this baseline identity
@@ -144,7 +242,57 @@ mod tests {
 
     #[test]
     fn cluster_key_is_stable_for_equal_identities() {
-        assert_eq!(identity().cluster_key(), identity().cluster_key());
+        assert_eq!(
+            identity().cluster_key(ClusterKeyStrategy::Full),
+            identity().cluster_key(ClusterKeyStrategy::Full)
+        );
+    }
+
+    #[test]
+    fn full_cluster_key_preserves_current_string_format() {
+        assert_eq!(
+            identity().cluster_key(ClusterKeyStrategy::Full).to_string(),
+            "Crash|http_5xx|500||POST /users|Json"
+        );
+    }
+
+    #[test]
+    fn strategies_ablate_only_their_declared_dimensions() {
+        let baseline = identity();
+
+        let mut different_endpoint = identity();
+        different_endpoint.endpoint = Some("GET /users".into());
+        assert_ne!(
+            baseline.cluster_key(ClusterKeyStrategy::Full),
+            different_endpoint.cluster_key(ClusterKeyStrategy::Full)
+        );
+        assert_eq!(
+            baseline.cluster_key(ClusterKeyStrategy::WithoutEndpoint),
+            different_endpoint.cluster_key(ClusterKeyStrategy::WithoutEndpoint)
+        );
+
+        let mut different_status = identity();
+        different_status.http_status = Some(502);
+        assert_eq!(
+            baseline.cluster_key(ClusterKeyStrategy::WithoutHttpStatus),
+            different_status.cluster_key(ClusterKeyStrategy::WithoutHttpStatus)
+        );
+
+        let mut different_response_class = identity();
+        different_response_class.response_class = ResponseClass::Html;
+        assert_eq!(
+            baseline.cluster_key(ClusterKeyStrategy::WithoutResponseClass),
+            different_response_class.cluster_key(ClusterKeyStrategy::WithoutResponseClass)
+        );
+
+        let mut different_all = identity();
+        different_all.endpoint = Some("GET /other".into());
+        different_all.http_status = Some(503);
+        different_all.response_class = ResponseClass::Plaintext;
+        assert_eq!(
+            baseline.cluster_key(ClusterKeyStrategy::Core),
+            different_all.cluster_key(ClusterKeyStrategy::Core)
+        );
     }
 
     #[test]

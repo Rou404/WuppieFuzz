@@ -57,6 +57,17 @@ def evaluate(report: dict[str, Any], input_path: Path) -> dict[str, Any]:
     if summary is not None and not isinstance(summary, dict):
         fail("'summary' must be an object when present")
 
+    cluster_key_strategy = report.get("cluster_key_strategy")
+    if cluster_key_strategy is not None and not isinstance(cluster_key_strategy, str):
+        fail("'cluster_key_strategy' must be a string when present")
+
+    included_key_fields = report.get("included_key_fields")
+    if included_key_fields is not None and (
+        not isinstance(included_key_fields, list)
+        or not all(isinstance(field, str) for field in included_key_fields)
+    ):
+        fail("'included_key_fields' must be an array of strings when present")
+
     clusters = report["clusters"]
     oracle_totals: defaultdict[str, int] = defaultdict(int)
     oracle_locations: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -133,6 +144,14 @@ def evaluate(report: dict[str, Any], input_path: Path) -> dict[str, Any]:
     if not isinstance(reproduced, int) or reproduced < 0:
         fail("'summary.reproduced' must be a non-negative integer when present")
 
+    non_reproducible = summary.get("non_reproducible")
+    if non_reproducible is not None and (
+        not isinstance(non_reproducible, int) or non_reproducible < 0
+    ):
+        fail(
+            "'summary.non_reproducible' must be a non-negative integer when present"
+        )
+
     unique_clusters = summary.get("unique_clusters", len(clusters))
     if not isinstance(unique_clusters, int) or unique_clusters < 0:
         fail("'summary.unique_clusters' must be a non-negative integer when present")
@@ -146,8 +165,11 @@ def evaluate(report: dict[str, Any], input_path: Path) -> dict[str, Any]:
         dedup_reduction = 1 - (unique_clusters / reproduced)
 
     metrics = {
+        "cluster_key_strategy": cluster_key_strategy,
+        "included_key_fields": included_key_fields,
         "total_files": summary.get("total_files"),
         "reproduced": reproduced,
+        "non_reproducible": non_reproducible,
         "dedup_clusters": unique_clusters,
         "dedup_reduction": dedup_reduction,
         "oracle_labeled_crashes": oracle_labeled_crashes,
