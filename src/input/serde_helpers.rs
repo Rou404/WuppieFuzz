@@ -26,6 +26,7 @@ pub struct SerializableOpenApiRequest {
     method: Method,
     path: String,
 
+    #[serde(with = "body_serde")]
     #[serde(default, skip_serializing_if = "Body::is_empty")]
     body: Body,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -50,6 +51,64 @@ impl From<SerializableOpenApiRequest> for OpenApiRequest {
             path: request.path,
             body: request.body,
             parameters: request.parameters,
+        }
+    }
+}
+
+mod body_serde {
+    use super::*;
+
+    pub fn serialize<S>(body: &Body, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serde_yaml::with::singleton_map::serialize(body, serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Body, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        value_to_body(value).map_err(D::Error::custom)
+    }
+
+    /// Convert YAML `Value` to `Body` enum.
+    ///
+    /// Accepts either tagged values (`!ApplicationJson`) or singleton maps (`ApplicationJson: {...}`).
+    /// Strips `!` prefix from tags, extracts variant + inner value, then dispatches to `body_from_variant`.
+    fn value_to_body(value: Value) -> Result<Body, serde_yaml::Error> {
+        match value {
+            Value::Tagged(tagged) => {
+                let TaggedValue { tag, value } = *tagged;
+                body_from_variant(tag.to_string().trim_start_matches('!'), value)
+            }
+            Value::Mapping(map) if map.len() == 1 => {
+                let (variant, value) = map.into_iter().next().expect("map length checked above");
+                match variant {
+                    Value::String(variant) => body_from_variant(&variant, value),
+                    other => Err(Error::custom(format!(
+                        "body variant must be a string, got {other:?}"
+                    ))),
+                }
+            }
+            other => Err(Error::custom(format!(
+                "body must be a tagged value or singleton map, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Map variant name to `Body` constructor, deserialize inner value.
+    ///
+    /// Valid variants: `Empty`, `TextPlain`, `ApplicationJson`, `XWwwFormUrlencoded`.
+    /// Each (except `Empty`) deserializes its paired `Value` using `serde_yaml::from_value`.
+    fn body_from_variant(variant: &str, value: Value) -> Result<Body, serde_yaml::Error> {
+        match variant {
+            "Empty" => Ok(Body::Empty),
+            "TextPlain" => Ok(Body::TextPlain(serde_yaml::from_value(value)?)),
+            "ApplicationJson" => Ok(Body::ApplicationJson(serde_yaml::from_value(value)?)),
+            "XWwwFormUrlencoded" => Ok(Body::XWwwFormUrlencoded(serde_yaml::from_value(value)?)),
+            other => Err(Error::custom(format!("unknown body variant {other}"))),
         }
     }
 }
@@ -166,13 +225,25 @@ fn value_to_parameter_contents(val: Value) -> Result<ParameterContents, serde_ya
         Value::String(s) => Ok(ParameterContents::LeafValue(SimpleValue::String(s))),
 
         Value::Number(n) => {
-            // Convert YAML number into f64 for SimpleValue::Number (adjust if needed)
+            // Preserve integer semantics when possible so IDs and counters are not
+            // serialized as floating-point values in generated requests.
+            if let Some(i) = n.as_i64() {
+                return Ok(ParameterContents::LeafValue(SimpleValue::Number(
+                    serde_json::Number::from(i),
+                )));
+            }
+            if let Some(u) = n.as_u64() {
+                return Ok(ParameterContents::LeafValue(SimpleValue::Number(
+                    serde_json::Number::from(u),
+                )));
+            }
+
             let f = n
                 .as_f64()
                 .ok_or_else(|| -> serde_yaml::Error { Error::custom("invalid number") })?;
-            Ok(ParameterContents::LeafValue(SimpleValue::Number(
-                serde_json::Number::from_f64(f).unwrap(),
-            )))
+            let number = serde_json::Number::from_f64(f)
+                .ok_or_else(|| -> serde_yaml::Error { Error::custom("invalid floating number") })?;
+            Ok(ParameterContents::LeafValue(SimpleValue::Number(number)))
         }
 
         Value::Bool(b) => Ok(ParameterContents::LeafValue(SimpleValue::Bool(b))),
@@ -189,5 +260,104 @@ impl<'de> Deserialize<'de> for ParameterContents {
         let val = Value::deserialize(deserializer)?;
         value_to_parameter_contents(val)
             .map_err(|e| D::Error::custom(format!("Deserialization failed: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::{OpenApiInput, parameter::SimpleValue};
+
+    #[test]
+    fn direct_string_body_serializes_without_nested_enum_error() {
+        let input = OpenApiInput(vec![OpenApiRequest {
+            method: Method::Post,
+            path: "/customers/{customerId}/documents".to_string(),
+            body: Body::ApplicationJson(ParameterContents::LeafValue(SimpleValue::String(
+                "Offer_Letter".to_string(),
+            ))),
+            parameters: BTreeMap::new(),
+        }]);
+
+        let yaml = serde_yaml::to_string(&input).expect("failed to serialize OpenApiInput");
+
+        assert!(yaml.contains("ApplicationJson"));
+        assert!(yaml.contains("!String Offer_Letter"));
+
+        let parsed: OpenApiInput = serde_yaml::from_str(&yaml).expect("failed to deserialize YAML");
+        match &parsed.0[0].body {
+            Body::ApplicationJson(ParameterContents::LeafValue(SimpleValue::String(value))) => {
+                assert_eq!(value, "Offer_Letter");
+            }
+            other => panic!("unexpected body value: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tagged_body_yaml_still_deserializes() {
+        let yaml = "- method: POST\n  path: /documents\n  body: !ApplicationJson\n    type: !String Offer_Letter\n";
+
+        let parsed: OpenApiInput = serde_yaml::from_str(yaml).expect("failed to deserialize YAML");
+
+        match &parsed.0[0].body {
+            Body::ApplicationJson(ParameterContents::Object(map)) => match map.get("type") {
+                Some(ParameterContents::LeafValue(SimpleValue::String(value))) => {
+                    assert_eq!(value, "Offer_Letter");
+                }
+                other => panic!("unexpected type value: {other:?}"),
+            },
+            other => panic!("unexpected body value: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn yaml_integer_stays_integer_number() {
+        let parsed: ParameterContents = serde_yaml::from_str("42").expect("failed to parse YAML");
+
+        match parsed {
+            ParameterContents::LeafValue(SimpleValue::Number(n)) => {
+                assert_eq!(n.as_i64(), Some(42));
+                assert_eq!(n.as_u64(), Some(42));
+            }
+            other => panic!("unexpected parsed value: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn yaml_float_stays_float_number() {
+        let parsed: ParameterContents = serde_yaml::from_str("42.5").expect("failed to parse YAML");
+
+        match parsed {
+            ParameterContents::LeafValue(SimpleValue::Number(n)) => {
+                assert_eq!(n.as_f64(), Some(42.5));
+                assert_eq!(n.as_i64(), None);
+            }
+            other => panic!("unexpected parsed value: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn yaml_mapping_preserves_integer_parameter_value() {
+        let parsed: ParameterContents =
+            serde_yaml::from_str("id: 123\nratio: 1.25\n").expect("failed to parse YAML");
+
+        match parsed {
+            ParameterContents::Object(map) => {
+                match map.get("id") {
+                    Some(ParameterContents::LeafValue(SimpleValue::Number(id))) => {
+                        assert_eq!(id.as_i64(), Some(123));
+                    }
+                    other => panic!("unexpected id value: {other:?}"),
+                }
+
+                match map.get("ratio") {
+                    Some(ParameterContents::LeafValue(SimpleValue::Number(ratio))) => {
+                        assert_eq!(ratio.as_f64(), Some(1.25));
+                    }
+                    other => panic!("unexpected ratio value: {other:?}"),
+                }
+            }
+            other => panic!("unexpected parsed value: {other:?}"),
+        }
     }
 }
